@@ -1,20 +1,32 @@
 # hotkey-translation config.
 # Copy to ~/.config/hotkey-translation/config.toml (mode 600) and fill the key.
-# Get a key at https://openrouter.ai/keys . Env OPENROUTER_API_KEY overrides this file.
+#
+# Provider: "openrouter" (default, live free-model list, no curated list) or
+# "groq" (https://api.groq.com/openai/v1, chat models from a live /models
+# fetch, key from https://console.groq.com/keys). HT_PROVIDER env overrides
+# this, and the provider is also inferred from base_url when unset.
+# Env GROQ_API_KEY / OPENROUTER_API_KEY override the keys below.
+provider = "openrouter"
 
 openrouter_api_key = "PASTE_YOUR_KEY_HERE"
+# groq_api_key = "PASTE_YOUR_KEY_HERE"
 
 # Translation direction. Any code the model understands works; common ones are
 # mapped to full names for the prompt (zh, en, ja, ko, fr, de, es, ru, ...).
 source_lang = "zh"
 target_lang = "en"
 
-# Optional pinned model. Leave unset/empty to follow the last pick, falling
-# back to the first live free model. There is no curated list: the picker
-# (hotkey-translation --pick) fetches the current free models from OpenRouter.
+# Optional pinned model. Leave unset/empty to follow the last pick on the
+# active provider, falling back to a default from the live list (first free
+# model on OpenRouter; a preferred general chat model on Groq, else the
+# largest context). The picker (hotkey-translation --pick) fetches the
+# current list live: free text models on OpenRouter, chat models on Groq
+# (whisper/tts/guard models excluded). Groq catalogs vary by account, so
+# pin only an id shown by --list-models, e.g. "openai/gpt-oss-20b".
 model = ""
 
-# Seconds to cache the fetched model list. TTL 0 refetches every pick.
+# Seconds to cache the fetched model list, per provider. TTL 0 refetches
+# every pick.
 models_ttl_secs = 86400
 
 # Request timeout in seconds.
@@ -24,5 +36,8 @@ timeout_secs = 30
 # it, so raise this when a model returns finish_reason=length with no text.
 max_tokens = 512
 
-# API base. Leave default; tests override via OPENROUTER_BASE_URL env.
+# API base. Leave at the provider default; tests override via
+# OPENROUTER_BASE_URL / GROQ_BASE_URL env. A base_url naming the other
+# provider is ignored in favor of the active provider's default.
 base_url = "https://openrouter.ai/api/v1"
+# base_url = "https://api.groq.com/openai/v1"

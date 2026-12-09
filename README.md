@@ -1,7 +1,8 @@
 # hotkey-translation
 
-Type text in one language anywhere, get another language back via OpenRouter.
-Default direction is Chinese to English; both ends are configurable.
+Type text in one language anywhere, get another language back via OpenRouter
+or Groq. Default provider is OpenRouter, default direction is Chinese to
+English; both are configurable.
 
 ## Flow
 
@@ -30,8 +31,9 @@ the window the IME is left in English, and the model window restores whatever
 mode was active when it opened.
 
 Model choice is not part of the typing flow. The active model is the config
-`model` if set, else the last picked one, else the
-first live free model.
+`model` if set, else the last picked one on the active provider, else a
+provider default from the live list (first free model on OpenRouter; a
+preferred general chat model on Groq, else the largest context).
 
 ## Binding
 
@@ -49,14 +51,31 @@ window reaches the same list.
 ## Picking a model
 
 `hotkey-translation --pick` opens the model window directly. The list comes from
-the live OpenRouter `/models` response, filtered to free text models. The cache
-(`~/.cache/hotkey-translation/models.json`) stores the raw payload, so filter
-changes apply on the next read instead of waiting for the TTL. A fresh cache
-(default one day) skips the network; a stale one is served immediately and
-refreshed in the background, so the window never blocks on `/models`. Only a
-missing cache pays one blocking fetch (about half a second here).
-`--list-models` prints the current rows, `--refresh-models` updates the cache by
-hand.
+the live `/models` response of the active provider: OpenRouter filtered to
+free text models, Groq filtered to chat models (whisper/tts rows dropped,
+key sent as a bearer token). Each provider has its own cache
+(`models.json` for OpenRouter, `models_groq.json` for Groq) and its own
+last-pick file, so switching providers never resurrects a foreign model id.
+The cache stores the raw payload, so filter changes apply on the next read
+instead of waiting for the TTL. A fresh cache (default one day) skips the
+network; a stale one is served immediately and refreshed in the background,
+so the window never blocks on `/models`. Only a missing cache pays one
+blocking fetch (about half a second here). `--list-models` prints the
+current rows, `--refresh-models` updates the cache by hand.
+
+## Providers
+
+Set `provider = "groq"` in the config (or `HT_PROVIDER=groq`) plus
+`groq_api_key` (from https://console.groq.com/keys, or `GROQ_API_KEY` env).
+The base URL then defaults to `https://api.groq.com/openai/v1`; an explicit
+`base_url` naming the other provider is ignored in favor of that default,
+so a copied OpenRouter example config works after changing only `provider`
+and the key. Groq catalogs vary by account and ids get retired, so pin only
+an id from `--list-models` (for example `openai/gpt-oss-20b`), or leave
+`model` empty and let `--pick` choose. Requests send an identifying
+`User-Agent`: Groq's Cloudflare edge rejects the default python-urllib
+agent with 403. The OpenRouter-only `reasoning` request flag is never sent
+to Groq.
 
 ## Clipboard
 
@@ -72,7 +91,8 @@ when `WAYLAND_DISPLAY` is set.
 ```sh
 cp config.example.toml ~/.config/hotkey-translation/config.toml
 chmod 600 ~/.config/hotkey-translation/config.toml
-# edit it, fill openrouter_api_key (https://openrouter.ai/keys)
+# edit it, fill openrouter_api_key (https://openrouter.ai/keys), or set
+# provider = "groq" and fill groq_api_key (https://console.groq.com/keys)
 ln -sf /path/to/hotkey-translation ~/.local/bin/hotkey-translation
 ```
 
@@ -84,13 +104,13 @@ provider policy on OpenRouter before sending anything private.
 | Symptom | Cause / fix |
 |---|---|
 | `clipboard is empty` | No rofi path only: copy first, `Ctrl+C`, then run the hotkey |
-| `missing API key` | Fill `openrouter_api_key`, or export `OPENROUTER_API_KEY` |
+| `missing API key` | Fill `openrouter_api_key`/`groq_api_key` for the active `provider`, or export `OPENROUTER_API_KEY`/`GROQ_API_KEY` |
 | `missing language` | Set `source_lang`/`target_lang` in the config |
 | `401` | Wrong or revoked key |
 | `404` | Model ID retired, pick another with `hotkey-translation --pick` |
 | `429` | Free tier quota hit, wait and retry |
 | `model returned no translation` | Reasoning model burned `max_tokens` on hidden thinking; raise `max_tokens` or pick another model |
-| `no free models` | `/models` unreachable and no cache; check network |
+| `no models from ...` | `/models` unreachable and no cache; check network and API key |
 | No notification | `notify-send` missing or D-Bus down; translation still lands in clipboard |
 
 ## Test
@@ -102,6 +122,7 @@ provider policy on OpenRouter before sending anything private.
 ./tests/keys_test.sh
 ./tests/cache_test.sh
 ./tests/clipboard_test.sh
+./tests/groq_test.sh
 ```
 
 `fake_server_test.sh` bypasses the input prompt via `HT_TEXT`/`HT_MODEL` and
@@ -112,6 +133,9 @@ the defaults are `zh` to `en`. `keys_test.sh` replays the window loop (Ctrl+Tab,
 model selection, text) with a stub rofi. `cache_test.sh` asserts the raw payload
 cache, the warm no-network path, read-time filters, and the stale serve plus
 background refresh. `clipboard_test.sh` asserts the X11 fallback.
+`groq_test.sh` runs the same flow against a fake Groq server: bearer auth on
+`/models` and chat, chat-model filtering, per-provider cache file, and no
+OpenRouter-only `reasoning` field in the request.
 
 ## License
 

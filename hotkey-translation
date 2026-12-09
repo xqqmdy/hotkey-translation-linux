@@ -9,7 +9,8 @@ The model is never asked for in this flow: `hotkey-translation --pick` opens a
 live free-model list (fetched from OpenRouter, not a curated list).
 
 Config: ~/.config/hotkey-translation/config.toml (see config.example.toml).
-Env overrides: HT_CONFIG, OPENROUTER_API_KEY, OPENROUTER_BASE_URL,
+Env overrides: HT_CONFIG, HT_PROVIDER (openrouter or groq),
+OPENROUTER_API_KEY / GROQ_API_KEY, OPENROUTER_BASE_URL / GROQ_BASE_URL,
 HT_TEXT (skip input prompt), HT_MODEL (skip model resolution).
 Fallback: no rofi binary -> translate clipboard content directly.
 Stdlib only.
@@ -25,7 +26,31 @@ import time
 import tomllib
 import urllib.request
 
-DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+# Both providers speak the OpenAI chat-completions shape, so one code path
+# serves both; only the base URL, key names, /models filtering, and the
+# OpenRouter-only reasoning flag differ.
+PROVIDERS = {
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "key_env": "OPENROUTER_API_KEY",
+        "base_env": "OPENROUTER_BASE_URL",
+        "key_cfg": "openrouter_api_key",
+        "label": "OpenRouter",
+    },
+    "groq": {
+        "base_url": "https://api.groq.com/openai/v1",
+        "key_env": "GROQ_API_KEY",
+        "base_env": "GROQ_BASE_URL",
+        "key_cfg": "groq_api_key",
+        "label": "Groq",
+    },
+}
+DEFAULT_PROVIDER = "openrouter"
+DEFAULT_BASE_URL = PROVIDERS[DEFAULT_PROVIDER]["base_url"]
+# Groq sits behind Cloudflare, which answers 403 (error 1010) to the default
+# python-urllib User-Agent on both /models and /chat/completions. Sending an
+# identifying agent avoids the bot rule; OpenRouter accepts it too.
+USER_AGENT = "hotkey-translation/1.0"
 CONFIG_DEFAULT = os.path.expanduser("~/.config/hotkey-translation/config.toml")
 DEFAULT_MAX_TOKENS = 512
 
@@ -155,6 +180,54 @@ def load_config(path):
         die("cannot read config", f"{path}: {e}", 2)
     except tomllib.TOMLDecodeError as e:
         die("bad config TOML", f"{path}: {e}", 2)
+
+
+def provider_of_url(url):
+    """Provider implied by a known base URL, else None (custom/localhost)."""
+    url = url or ""
+    if "api.groq.com" in url:
+        return "groq"
+    if "openrouter.ai" in url:
+        return "openrouter"
+    return None
+
+
+def resolve_provider(cfg, base_hint=""):
+    """HT_PROVIDER, else config provider, else inferred from base_url,
+    else openrouter. An explicit name wins over a stale base_url left over
+    from the other provider's default."""
+    explicit = str(os.environ.get("HT_PROVIDER")
+                   or cfg.get("provider", "") or "").strip().lower()
+    if explicit:
+        if explicit not in PROVIDERS:
+            die("bad provider", f"provider={explicit!r}, expected "
+                + " or ".join(PROVIDERS), 2)
+        return explicit
+    inferred = (provider_of_url(base_hint)
+                or provider_of_url(os.environ.get("GROQ_BASE_URL", ""))
+                or provider_of_url(os.environ.get("OPENROUTER_BASE_URL", "")))
+    return inferred or DEFAULT_PROVIDER
+
+
+def resolve_base_url(cfg, provider):
+    """Provider env URL, else config base_url, else the provider default.
+    A config base_url naming the other provider's host is the stale default
+    from a copied example file, so it yields to the provider default."""
+    env_url = os.environ.get(PROVIDERS[provider]["base_env"])
+    if env_url:
+        return env_url
+    cfg_base = str(cfg.get("base_url", "") or "").strip()
+    if cfg_base:
+        inferred = provider_of_url(cfg_base)
+        if inferred and inferred != provider:
+            return PROVIDERS[provider]["base_url"]
+        return cfg_base
+    return PROVIDERS[provider]["base_url"]
+
+
+def resolve_api_key(cfg, provider):
+    spec = PROVIDERS[provider]
+    return os.environ.get(spec["key_env"]) or cfg.get(spec["key_cfg"], "") or ""
 
 
 def read_clipboard():
@@ -400,11 +473,11 @@ def parse_model_row(row):
     return ""
 
 
-def pick_model(models, current):
-    """Model window: rofi dmenu over the live free list, Enter picks.
+def pick_model(models, current, prompt="free model"):
+    """Model window: rofi dmenu over the live model list, Enter picks.
     Model ids are ASCII, so the IME is set to English for the dialog and the
     previous mode is restored afterwards."""
-    cmd = ["rofi", "-dmenu", "-i", "-p", "free model",
+    cmd = ["rofi", "-dmenu", "-i", "-p", prompt,
            "-mesg", f"current: {current}    Enter: select    Esc: back",
            "-theme", theme_file(12, "Filter models")]
     prev = rime_ascii()
@@ -457,6 +530,22 @@ LAST_MODEL = os.path.join(CACHE_DIR, "last_model")
 MODELS_TTL = 86400
 
 
+def models_cache_path(provider="openrouter"):
+    """OpenRouter keeps the historical models.json path; other providers
+    get their own file so switching providers does not thrash one cache."""
+    if provider == "openrouter":
+        return MODELS_CACHE
+    return os.path.join(CACHE_DIR, f"models_{provider}.json")
+
+
+def last_model_path(provider="openrouter"):
+    """Per-provider last pick: a model id from one provider is meaningless
+    (404) on the other, so picks never carry across providers."""
+    if provider == "openrouter":
+        return LAST_MODEL
+    return os.path.join(CACHE_DIR, f"last_model_{provider}")
+
+
 def read_json(path):
     try:
         with open(path) as f:
@@ -476,9 +565,12 @@ def write_json(path, data):
         pass
 
 
-def filter_models(rows):
-    """Free, text-only models from a raw /models payload.
+def filter_models(rows, provider="openrouter"):
+    """Text-only models from a raw /models payload.
 
+    OpenRouter: free models only (pricing or :free). Groq has no pricing in
+    its payload and every listed chat model costs the same quota, so the
+    filter drops only the non-chat models by id (whisper, tts, embeddings).
     Applied on every read, so rule changes take effect immediately instead of
     waiting for the cache to expire.
     """
@@ -486,6 +578,22 @@ def filter_models(rows):
     for row in rows or []:
         mid = row.get("id") or ""
         if not mid:
+            continue
+        if provider == "groq":
+            if row.get("active") is False:
+                continue
+            low = mid.lower()
+            if any(tok in low for tok in
+                   ("whisper", "tts", "playai", "embed", "image", "orpheus",
+                    "prompt-guard", "safeguard")):
+                continue  # speech/image/classifier models cannot translate;
+                # orpheus is TTS, prompt-guard/safeguard are guard models
+            ctx = row.get("context_window") or row.get("context_length")
+            models.append({
+                "id": mid,
+                "name": row.get("name") or mid,
+                "ctx": f"{ctx // 1000}K" if isinstance(ctx, int) and ctx else "",
+            })
             continue
         arch = row.get("architecture") or {}
         outs = arch.get("output_modalities")
@@ -501,7 +609,7 @@ def filter_models(rows):
             free = False
         if not (free or mid.endswith(":free")):
             continue
-        ctx = row.get("context_length")
+        ctx = row.get("context_length") or row.get("context_window")
         models.append({
             "id": mid,
             "name": row.get("name") or mid,
@@ -511,39 +619,52 @@ def filter_models(rows):
     return models
 
 
-def download_models(base_url):
-    """Raw /models payload, or None on failure."""
+def download_models(base_url, api_key="", provider="openrouter"):
+    """Raw /models payload, or None on failure. OpenRouter lists models
+    publicly; Groq requires the bearer key, sent whenever one is known."""
     url = base_url.rstrip("/") + "/models"
+    headers = {"User-Agent": USER_AGENT}
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://github.com/xqqmdy/hotkey-translation"
+        headers["X-Title"] = "hotkey-translation"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
-        req = urllib.request.Request(url, headers={
-            "HTTP-Referer": "https://github.com/xqqmdy/hotkey-translation",
-            "X-Title": "hotkey-translation",
-        })
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=8) as resp:
             payload = json.loads(resp.read().decode())
         return payload.get("data") or None
-    except (urllib.error.URLError, ValueError, OSError):
+    except urllib.error.HTTPError as e:
+        dbg(f"/models fetch failed: HTTP {e.code}")
+        return None
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        dbg(f"/models fetch failed: {e}")
         return None
 
 
-def write_models_cache(base_url, rows):
-    write_json(MODELS_CACHE, {"fetched": time.time(), "base": base_url,
-                              "data": rows})
+def write_models_cache(base_url, rows, provider="openrouter"):
+    write_json(models_cache_path(provider),
+               {"fetched": time.time(), "base": base_url, "provider": provider,
+                "data": rows})
 
 
-def refresh_in_background():
+def refresh_in_background(provider="openrouter"):
     """Update the cache without making the user wait for the network."""
+    env = dict(os.environ)
+    env["HT_PROVIDER"] = provider
     try:
         subprocess.Popen([sys.executable, os.path.realpath(sys.argv[0]),
                           "--refresh-models"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+                         stderr=subprocess.DEVNULL, start_new_session=True,
+                         env=env)
     except OSError:
         pass
 
 
-def fetch_models(base_url, ttl):
-    """Free models for the window.
+def fetch_models(base_url, ttl, provider="openrouter", api_key=""):
+    """Models for the window (free text models on OpenRouter, chat models
+    on Groq).
 
     The cache holds the raw /models payload and filters run on read. A fresh
     cache is used without network. A stale one is served immediately and
@@ -551,67 +672,106 @@ def fetch_models(base_url, ttl):
     missing cache costs one blocking fetch. The older cache format (filtered
     "models") is still read as a fallback.
     """
-    cached = read_json(MODELS_CACHE)
+    cached = read_json(models_cache_path(provider))
     legacy = None
     if isinstance(cached, dict) and cached.get("base") == base_url:
         age = time.time() - cached.get("fetched", 0)
         rows = cached.get("data")
         if rows:
-            models = filter_models(rows)
+            models = filter_models(rows, provider)
             if age < ttl:
                 return models
             if models:
-                refresh_in_background()
+                refresh_in_background(provider)
                 return models
         legacy = cached.get("models")
 
-    rows = download_models(base_url)
+    rows = download_models(base_url, api_key, provider)
     if rows:
-        write_models_cache(base_url, rows)
-        return filter_models(rows)
+        write_models_cache(base_url, rows, provider)
+        return filter_models(rows, provider)
 
     return legacy or []
 
 
-def last_model():
+def last_model(provider="openrouter"):
     try:
-        with open(LAST_MODEL) as f:
+        with open(last_model_path(provider)) as f:
             return f.read().strip()
     except OSError:
         return ""
 
 
-def save_last_model(model):
+def save_last_model(model, provider="openrouter"):
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
-        with open(LAST_MODEL, "w") as f:
+        with open(last_model_path(provider), "w") as f:
             f.write(model)
     except OSError:
         pass
 
 
-def resolve_model(cfg, base_url):
-    """Pinned config model, else last picked, else first live free model."""
+# General-purpose Groq chat models, best first, used only for the unpicked
+# fallback. Availability varies by account, so absence is fine.
+GROQ_PREFERRED_MODELS = (
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "llama-3.1-8b-instant",
+)
+
+
+def pick_default_model(models, provider="openrouter"):
+    """Fallback when nothing is pinned or picked. OpenRouter: first
+    alphabetical (free list order). Groq: a preferred general chat model
+    when present, else the largest context. Alphabetical first on Groq
+    would land on niche models (e.g. an Arabic-only 7B) before any
+    general-purpose one."""
+    if not models:
+        return ""
+    if provider == "groq":
+        ids = {m["id"] for m in models}
+        for pref in GROQ_PREFERRED_MODELS:
+            if pref in ids:
+                return pref
+
+        def ctx_k(m):
+            try:
+                return int(str(m.get("ctx") or "0").rstrip("K"))
+            except ValueError:
+                return 0
+
+        return max(models, key=lambda m: (ctx_k(m), m["id"]))["id"]
+    return models[0]["id"]
+
+
+def resolve_model(cfg, base_url, provider="openrouter", api_key=""):
+    """Pinned config model, else last picked on this provider, else the
+    provider default from the live model list."""
     pinned = os.environ.get("HT_MODEL") or cfg.get("model", "")
     if pinned:
         return pinned
-    last = last_model()
+    last = last_model(provider)
     if last:
         return last
-    models = fetch_models(base_url, int(cfg.get("models_ttl_secs", MODELS_TTL)))
-    return models[0]["id"] if models else ""
+    models = fetch_models(base_url, int(cfg.get("models_ttl_secs", MODELS_TTL)),
+                          provider, api_key)
+    return pick_default_model(models, provider)
 
 
-def post_chat(base_url, api_key, payload, timeout):
+def post_chat(base_url, api_key, payload, timeout, provider="openrouter"):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://github.com/xqqmdy/hotkey-translation"
+        headers["X-Title"] = "hotkey-translation"
     req = urllib.request.Request(
         base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(payload).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/xqqmdy/hotkey-translation",
-            "X-Title": "hotkey-translation",
-        },
+        headers=headers,
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
@@ -624,20 +784,24 @@ def read_error(e):
         return ""
 
 
-def api_error(e, detail):
+def api_error(e, detail, provider="openrouter"):
+    spec = PROVIDERS[provider]
+    label = spec["label"]
     if e.code == 401:
-        die("OpenRouter auth failed (401)", "check openrouter_api_key in config")
+        die(f"{label} auth failed (401)",
+            f"check {spec['key_cfg']} in config or {spec['key_env']} env")
     if e.code == 402:
-        die("OpenRouter payment required (402)", detail or "free model unavailable")
+        die(f"{label} payment required (402)", detail or "model unavailable")
     if e.code == 404:
-        die("model not found (404)", "free model IDs rotate, run: hotkey-translation --pick")
+        die("model not found (404)",
+            "model IDs rotate, run: hotkey-translation --pick")
     if e.code == 429:
-        die("rate limited (429)", "free tier quota hit, wait and retry")
-    die(f"OpenRouter HTTP {e.code}", detail)
+        die("rate limited (429)", "quota hit, wait and retry")
+    die(f"{label} HTTP {e.code}", detail)
 
 
 def translate(base_url, api_key, model, text, timeout, prompt,
-              max_tokens=DEFAULT_MAX_TOKENS):
+              max_tokens=DEFAULT_MAX_TOKENS, provider="openrouter"):
     payload = {
         "model": model,
         "temperature": 0.2,
@@ -648,22 +812,24 @@ def translate(base_url, api_key, model, text, timeout, prompt,
         ],
     }
     cache_key = (base_url, model)
-    if cache_key not in REASONING_UNSUPPORTED:
+    # The reasoning flag is OpenRouter-specific; Groq rejects unknown
+    # fields with 400, so it is never sent there.
+    if provider == "openrouter" and cache_key not in REASONING_UNSUPPORTED:
         payload["reasoning"] = {"enabled": False}
     try:
         try:
-            data = post_chat(base_url, api_key, payload, timeout)
+            data = post_chat(base_url, api_key, payload, timeout, provider)
         except urllib.error.HTTPError as e:
             detail = read_error(e)
             # A 400 can mean the endpoint rejects the reasoning flag; retry
             # once without it and surface the retry's error if that fails too.
             if e.code != 400 or "reasoning" not in payload:
-                api_error(e, detail)
+                api_error(e, detail, provider)
             REASONING_UNSUPPORTED.add(cache_key)
             payload.pop("reasoning")
-            data = post_chat(base_url, api_key, payload, timeout)
+            data = post_chat(base_url, api_key, payload, timeout, provider)
     except urllib.error.HTTPError as e:
-        api_error(e, read_error(e))
+        api_error(e, read_error(e), provider)
     except urllib.error.URLError as e:
         die("network error", str(e.reason)[:200])
     try:
@@ -689,15 +855,15 @@ def translate(base_url, api_key, model, text, timeout, prompt,
 
 def main():
     cfg = load_config(os.environ.get("HT_CONFIG", CONFIG_DEFAULT))
-    base_url = os.environ.get("OPENROUTER_BASE_URL") or cfg.get("base_url", DEFAULT_BASE_URL)
+    provider = resolve_provider(cfg, str(cfg.get("base_url", "") or ""))
+    base_url = resolve_base_url(cfg, provider)
+    api_key = resolve_api_key(cfg, provider)
 
     if "--refresh-models" in sys.argv[1:]:
-        rows = download_models(base_url)
+        rows = download_models(base_url, api_key, provider)
         if rows:
-            write_models_cache(base_url, rows)
+            write_models_cache(base_url, rows, provider)
         return
-
-    api_key = os.environ.get("OPENROUTER_API_KEY") or cfg.get("openrouter_api_key", "")
     try:
         timeout = int(cfg.get("timeout_secs", 30))
     except (TypeError, ValueError):
@@ -711,27 +877,32 @@ def main():
     except (TypeError, ValueError):
         max_tokens = DEFAULT_MAX_TOKENS
 
+    spec = PROVIDERS[provider]
     if not api_key or api_key == "PASTE_YOUR_KEY_HERE":
-        die("missing API key", "fill openrouter_api_key in ~/.config/hotkey-translation/config.toml", 2)
+        die("missing API key",
+            f"fill {spec['key_cfg']} in ~/.config/hotkey-translation/config.toml "
+            f"or set {spec['key_env']}", 2)
 
-    model = resolve_model(cfg, base_url)
+    model = resolve_model(cfg, base_url, provider, api_key)
+    pick_prompt = "free model" if provider == "openrouter" else "model"
 
     # --pick: model chooser only, no translation. Bound to its own hotkey so
     # the normal flow never asks for a model.
     if "--list-models" in sys.argv[1:]:
-        for row in model_rows(fetch_models(base_url, ttl)):
+        for row in model_rows(fetch_models(base_url, ttl, provider, api_key)):
             print(row)
         return
 
     if "--pick" in sys.argv[1:]:
         if shutil.which("rofi") is None:
             die("rofi not found", "the picker needs rofi", 2)
-        models = fetch_models(base_url, ttl)
+        models = fetch_models(base_url, ttl, provider, api_key)
         if not models:
-            die("no free models", "cannot fetch the model list; check network")
-        chosen = pick_model(models, model)
+            die(f"no models from {spec['label']}",
+                "cannot fetch the model list; check network and API key")
+        chosen = pick_model(models, model, pick_prompt)
         if chosen:
-            save_last_model(chosen)
+            save_last_model(chosen, provider)
             print(chosen)
             notify("translation model", chosen)
         return
@@ -747,8 +918,8 @@ def main():
     dst_name = lang_name(dst_code)
     prompt = build_prompt(src_code, dst_code)
     ime_mode_value = ime_mode(src_code)
-    cached_rows = (read_json(MODELS_CACHE) or {}).get("data") or []
-    label = model_label(model, filter_models(cached_rows))
+    cached_rows = (read_json(models_cache_path(provider)) or {}).get("data") or []
+    label = model_label(model, filter_models(cached_rows, provider))
     info = f"model: {label}  \u00b7  {src_code} \u2192 {dst_code}"
 
     use_rofi = shutil.which("rofi") is not None
@@ -760,33 +931,34 @@ def main():
             if not text:
                 die("clipboard is empty", "select text, Ctrl+C, then hotkey again")
         else:
-            models = fetch_models(base_url, ttl)
+            models = fetch_models(base_url, ttl, provider, api_key)
             while True:
                 rc, typed = translate_window(
                     info, f"{src_code}\u2192{dst_code}",
                     f"Type {lang_name(src_code)}, Enter to translate to "
                     f"{lang_name(dst_code)}", ime_mode_value)
                 if rc == 10:
-                    chosen = pick_model(models, model)
+                    chosen = pick_model(models, model, pick_prompt)
                     if chosen:
                         model = chosen
-                        save_last_model(model)
+                        save_last_model(model, provider)
                         info = (f"model: {model_label(model, models)}  \u00b7  "
                                 f"{src_code} \u2192 {dst_code}")
                     continue
                 if rc != 0 or not typed:
                     sys.exit(0)
-                models2 = fetch_models(base_url, ttl)
+                models2 = fetch_models(base_url, ttl, provider, api_key)
                 if typed.strip() in {m["id"] for m in models2}:
                     model = typed.strip()
-                    save_last_model(model)
+                    save_last_model(model, provider)
                     info = (f"model: {model_label(model, models2)}  \u00b7  "
                             f"{src_code} \u2192 {dst_code}")
                     continue
                 text = typed
                 break
 
-    result = translate(base_url, api_key, model, text, timeout, prompt, max_tokens)
+    result = translate(base_url, api_key, model, text, timeout, prompt,
+                       max_tokens, provider)
     write_clipboard(result)
     print(result)
     notify(f"translate [{model.split('/')[-1][:40]}]", result)
