@@ -30,7 +30,8 @@ the window the IME is left in English, and the model window restores whatever
 mode was active when it opened.
 
 Model choice is not part of the typing flow. The active model is the config
-`model` if set, else the last picked one, else the first live free model.
+`model` if set, else the last picked one, else the
+first live free model.
 
 ## Binding
 
